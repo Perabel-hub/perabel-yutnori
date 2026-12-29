@@ -55,3 +55,15 @@ test('the side that brings every piece home wins', () => {
   assert.deepEqual(t.state.winnerIds, ['p0']);
   assert.throws(() => table(yutnori, { count: 3, options: { teams: true } }).start());
 });
+
+test('several back-dos in a row retrace the way', () => {
+  const step = (t, steps) => t.edit(s => {
+    const { at, trail } = s.view.pieces[0][0];
+    Object.assign(s.view, { throws: [steps], throwsLeft: 0, moves: [{ piece: 0, use: 0, path: steps > 0 ? walk(at, steps) : [back(at, trail?.at(-1))] }] });
+    Object.assign(s, { stage: 'move', turnIds: ['p0'] });
+  }).send(0, { type: 'move', piece: 0, use: 0 }).view.pieces[0][0].at;
+  const visit = (at, ...steps) => { const t = ready([1], [[{ at }, home, home, home], [home, home, home, home]]); return steps.map(n => step(t, n)); };
+  assert.deepEqual(visit(24, 2, -1, -1, -1), [16, 15, 24, 23]);
+  assert.deepEqual(visit(10, 3, 1, -1, -1, -1), [22, 27, 22, 26, 25]);
+  assert.deepEqual(visit(13, 3, -1, -1), [16, 15, 14]);
+});

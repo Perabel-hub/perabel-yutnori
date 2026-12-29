@@ -10,7 +10,8 @@ export const options = {
 
 /** Steps of a throw: back-do is -1, do to mo are 1-5 and a fallen stick is 0. */
 export type Throw = -1 | 0 | 1 | 2 | 3 | 4 | 5;
-export interface Piece { at: number; came?: number }
+/** `trail` lists the spots a piece came along, so that every back-do retraces its way. */
+export interface Piece { at: number; trail?: number[] }
 export interface YutView {
   /** Team of each seat; pieces belong to a side. */
   sides: number[];
@@ -39,7 +40,7 @@ function pathOf(piece: Piece, steps: Throw): number[] {
   if (piece.at === DONE) return [];
   if (steps > 0) return walk(piece.at, steps);
   // Back-do cannot bring a waiting piece onto the board.
-  return piece.at === HOME ? [] : [back(piece.at, piece.came)];
+  return piece.at === HOME ? [] : [back(piece.at, piece.trail?.at(-1))];
 }
 
 function moves(t: T, seat: number) {
@@ -104,9 +105,10 @@ export const yutnori: TableGame<YutView, object, object, typeof options> = {
     const move = v.moves.find(m => m.piece === action.piece && m.use === action.use);
     if (!move) throw new Error('움직일 수 없는 말이에요.');
     const steps = v.throws[move.use], from = v.pieces[side][move.piece].at, to = move.path.at(-1)!;
-    const came = move.path.at(-2) ?? from;
+    const behind = v.pieces[side][move.piece].trail ?? [];
+    const trail = steps < 0 ? behind.slice(0, -1) : [...behind, ...(from === HOME ? [] : [from]), ...move.path.slice(0, -1)];
     v.pieces[side].forEach((piece, i) => {
-      if (from === HOME ? i === move.piece : piece.at === from) Object.assign(piece, { at: to, came });
+      if (from === HOME ? i === move.piece : piece.at === from) Object.assign(piece, { at: to, trail });
     });
     v.throws.splice(move.use, 1);
     t.event('move', { seat, side, piece: move.piece, from, path: move.path });
@@ -115,7 +117,7 @@ export const yutnori: TableGame<YutView, object, object, typeof options> = {
       v.pieces.forEach((pieces, other) => {
         if (other !== side) for (const piece of pieces) if (piece.at === to) {
           piece.at = HOME;
-          delete piece.came;
+          delete piece.trail;
           caught++;
         }
       });
