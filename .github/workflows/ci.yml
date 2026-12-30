@@ -1,0 +1,117 @@
+name: Game service checks and deploy
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install pinned Git dependencies
+        env:
+          GAME_CORE_READ_TOKEN: ${{ secrets.GAME_CORE_READ_TOKEN }}
+        run: |
+          test -n "$GAME_CORE_READ_TOKEN" || { echo 'Set GAME_CORE_READ_TOKEN in Actions secrets.' >&2; exit 1; }
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=credential.https://github.com.helper
+          export GIT_CONFIG_VALUE_0='!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$GAME_CORE_READ_TOKEN"; fi; }; f'
+          export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_1=ssh://git@github.com/
+          npm ci
+      - run: npm test
+      - name: Start integration NATS
+        run: docker run -d --name perabel-test-nats -p 127.0.0.1:4222:4222 nats:2.11-alpine --auth perabel-ci-token
+      - name: Check independent replicas through NATS
+        run: npm run test:nats
+        env:
+          NATS_TEST_SERVERS: nats://127.0.0.1:4222
+          NATS_TOKEN: perabel-ci-token
+      - name: Build standalone image
+        env:
+          GAME_CORE_READ_TOKEN: ${{ secrets.GAME_CORE_READ_TOKEN }}
+        run: docker build --secret id=game_core_token,env=GAME_CORE_READ_TOKEN -t perabel-game:test .
+
+  deploy:
+    name: Deploy game to GCP
+    needs: verify
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          : "${SSH_PRIVATE_KEY:?Set the GCP_SSH_KEY Actions secret}"
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+      - name: Deploy the tested commit
+        env:
+          GCP_HOST: ${{ secrets.GCP_HOST }}
+          GCP_USER: ${{ secrets.GCP_USER }}
+          DEPLOY_SHA: ${{ github.sha }}
+          DEPLOY_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          : "${GCP_HOST:?Set the GCP_HOST Actions secret}"
+          : "${GCP_USER:?Set the GCP_USER Actions secret}"
+          remote_command=$(printf 'bash -se -- %q %q' "$DEPLOY_SHA" "$DEPLOY_REPOSITORY")
+          ssh -i ~/.ssh/id_ed25519 \
+              -o IdentitiesOnly=yes \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=15 \
+              -o ServerAliveInterval=30 \
+              -o ServerAliveCountMax=10 \
+              "$GCP_USER@$GCP_HOST" "$remote_command" < scripts/deploy.sh
+
+  deploy-develop:
+    name: Deploy isolated develop environment
+    needs: verify
+    if: github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    concurrency:
+      group: develop-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Deploy tested develop commit
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.GCP_SSH_KEY }}
+          GCP_HOST: ${{ secrets.GCP_HOST }}
+          GCP_USER: ${{ secrets.GCP_USER }}
+          DEPLOY_SHA: ${{ github.sha }}
+          DEPLOY_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          : "${SSH_PRIVATE_KEY:?Set GCP_SSH_KEY}"
+          : "${GCP_HOST:?Set GCP_HOST}"
+          : "${GCP_USER:?Set GCP_USER}"
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          remote=$(printf 'bash -se -- %q %q' "$DEPLOY_SHA" "$DEPLOY_REPOSITORY")
+          ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "$GCP_USER@$GCP_HOST" "$remote" <<'EOF'
+            set -euo pipefail
+            bash "$HOME/perabel-develop/backend/scripts/deploy-develop.sh" "$1" "$2"
+          EOF
